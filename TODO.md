@@ -13,10 +13,21 @@ The following four entries are already in the private `PyGCHostAPI` in host comm
 | `update_refs` | Prepare candidate GC headers and handle immortals exactly as the serial collector does before workers subtract internal references. |
 | `visit_decref` | Traverse frames and other objects on the collecting thread with the host's actual subtraction visitor. The host uses visitor identity to recognize stack references whose refcounts are stored outside the object. |
 
-The plugin also uses the existing `deduce_unreachable` serial fallback, list helpers, tuple untracking and per-interpreter `plugin_ctx`. Workers traverse exact lists, tuples and dicts while the collecting thread holds the GIL. The collecting thread handles other traversals. Encountering a custom `tp_is_gc` during worker traversal requests a serial retry.
+The plugin also uses the existing `deduce_unreachable` serial fallback, list helpers, tuple untracking and per-interpreter `plugin_ctx`.
 
 - [ ] **Host contract tests.** Exercise the candidate-list flags and counts on success and serial retry. Cover embedded stack references and immortal objects. Verify that an older, shorter host table fails cleanly and that the PEP 848 plugin still loads.
-- [ ] **Broader parallel traversal.** If profiles justify running additional types on workers, agree on a host contract for which traversal and GC-membership slots can run there, including interpreter state and synchronization. The current port runs without Meta's `_Ci_PySetTStateForGC` hook.
+
+### Parallel `tp_traverse`
+
+Upstream CinderX calls `tp_traverse` on native workers in two phases. During subtraction, each worker visits the outgoing references of its assigned candidates. During marking, workers follow edges from live objects, including objects taken from another worker's deque. On Meta Python 3.14 and later, each worker calls `_Ci_PySetTStateForGC` with the collecting thread's state before either phase. The collecting thread retains the GIL. [Upstream worker entry point](https://github.com/facebookincubator/cinderx/blob/6bbc182ad5d78a0a7edefa2ada65001f492143b8/cinderx/ParallelGC/parallel_gc.c#L2187-L2216)
+
+The port uses the existing `tp_traverse(self, visit, arg)` signature. Workers traverse exact `list`, `tuple` and `dict` objects. For every other candidate, including subclasses, frames and extension objects, the GIL owner performs subtraction before workers start. After they join, it traverses reachable objects whose marking was deferred and follows newly discovered edges until the queue is empty. A separate check applies to each **referent**: if a worker would have to call a custom `tp_is_gc` to determine GC membership, the plugin restores the candidate list and retries serially. [Traversal eligibility](parallel_gc.c#L361-L379) · [Collection phases and fallback](parallel_gc.c#L1014-L1082)
+
+The following changes would let more types participate in upstream-style parallel traversal:
+
+- [ ] **Define worker eligibility for both slots.** Give the plugin a host-supported way to identify `tp_traverse` and `tp_is_gc` implementations that may run concurrently. Audit each implementation for read-only access to stable edges, thread-state lookups and shared scratch storage. Check the effective slots of subclasses. Keep unaudited extension callbacks on the GIL owner.
+- [ ] **Specify worker access to interpreter state.** For slots that need interpreter-local data, define which read-only context the host can supply, how a worker obtains it and when it expires. Workers must finish before the host resumes reclamation. Simply exposing the collecting thread's `PyThreadState *` would leave concurrent access to its mutable fields unspecified.
+- [ ] **Preserve frame stack-reference semantics.** During subtraction, `_PyGC_VisitStackRef` skips an embedded reference count when it recognizes the host's exact `visit_decref` callback. During marking, the same edge must be followed. Before enabling frame traversal on workers, give the host a way to distinguish those phases with the plugin's atomic subtraction visitor. Test a suspended frame whose locals keep a cycle alive, then release the frame and verify that the cycle is collected. [Host stack-reference handling](https://github.com/sergey-miryanov/cpython/blob/4aef9e6eafd/Python/gc.c#L465-L476)
 
 ## Remaining plugin work
 
